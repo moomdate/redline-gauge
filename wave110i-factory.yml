@@ -1,0 +1,78 @@
+
+name: REDLINE-WAVE110i Factory Build
+
+on:
+  push:
+    branches:
+      - wave110i-v2.0.3
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  factory:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: wave110i-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Install tools
+        run: pip install platformio "click<8.2" "esptool<5"
+
+      - name: Unit tests
+        run: pio test -e native
+
+      - name: Build firmware
+        run: pio run -e cyd-noinvert-spi40
+
+      - name: Create factory image
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD=".pio/build/cyd-noinvert-spi40"
+          mkdir -p release
+
+          BOOT_APP0="$(find "$HOME/.platformio/packages" \
+            -path "*/framework-arduinoespressif32/tools/partitions/boot_app0.bin" \
+            -print -quit)"
+          test -n "$BOOT_APP0"
+
+          VERSION="$(sed -n 's/^#define REDLINE_VERSION "\(.*\)"/\1/p' src/config.h)"
+          test -n "$VERSION"
+
+          IMAGE="release/redline-v${VERSION}-noinvert-spi40-factory.bin"
+
+          python -m esptool --chip esp32 merge_bin -o "$IMAGE" \
+            --flash_mode dio --flash_freq 40m --flash_size 4MB \
+            0x1000 "$BUILD/bootloader.bin" \
+            0x8000 "$BUILD/partitions.bin" \
+            0xe000 "$BOOT_APP0" \
+            0x10000 "$BUILD/firmware.bin"
+
+          python -m esptool --chip esp32 image_info "$BUILD/firmware.bin"
+          sha256sum "$IMAGE" > release/SHA256SUMS.txt
+          ls -lh release
+
+      - name: Upload factory firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-WAVE110i-noinvert-spi40-factory
+          path: |
+            release/*-factory.bin
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
