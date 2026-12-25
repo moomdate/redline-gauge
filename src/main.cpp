@@ -25,6 +25,7 @@
 #include "data/custom_source.h"
 #include "data/honda_source.h"
 #include "ui/link_ui.h"
+#include "ui/dtc_ui.h"
 #include "ui/scan_ui.h"
 #include "ui/i18n.h"
 #include "data/obd_source.h"
@@ -110,6 +111,7 @@ static void loadSettings() {
     settings.lang = prefs.getUChar("lang", settings.lang) ? 1 : 0;
     settings.hondaModel = prefs.getUChar("hmodel", settings.hondaModel);
     if (settings.hondaModel >= HM_COUNT) settings.hondaModel = HM_WAVE110;
+    settings.hondaAuto = prefs.getBool("hauto", settings.hondaAuto);
     settings.skin = prefs.getUChar("skin", settings.skin);
     if (settings.skin >= SKIN_COUNT) settings.skin = SKIN_DEFAULT;
     settings.alerts = prefs.getBool("alerts", settings.alerts);
@@ -144,6 +146,7 @@ static void saveSettings() {   // Preferences only writes keys whose value chang
     prefs.putUChar("units", settings.units);
     prefs.putUChar("lang", settings.lang);
     prefs.putUChar("hmodel", settings.hondaModel);
+    prefs.putBool("hauto", settings.hondaAuto);
     prefs.putUChar("skin", settings.skin);
     prefs.putBool("alerts", settings.alerts);
     prefs.putUChar("alcool", settings.alertCoolant);
@@ -190,6 +193,8 @@ static void printHelp() {
         "  touchcal (or BOOT button)   touchcal=reset   touchcal=xmin,xmax,ymin,ymax,axis\n"
         "  timer   timerlog   timerlog=clear   kdump (HONDA K raw tables)   klineinvert=on|off\n"
         "  klineuart=2|0 (HONDA K pins: 2=GPIO22/27, 0=GPIO3/1 USB header; 0 turns the USB log off)\n"
+        "  hmodel=auto|wave|giorno|pcx (HONDA K bike; auto = from the ECU ID)\n"
+        "  dtc (HONDA K: read the fault codes)   dtc=clear (ignition on, engine stopped)\n"
         "  units=kmh|mph (speed display)   lang=en|th (UI language)\n"
         "  obd=scan | obd=AA:BB:CC:DD:EE:FF   obdpin=1234|0000 (empty = auto)\n"
         "data (SERIAL mode):  rpm=3200 spd=86 clt=87 volt=13.9 iat=42 tps=30 fuel=65\n"
@@ -303,8 +308,11 @@ static void handleLine(char *line) {
     } else if (keyIs(p, "alerts", &v)) {
         s.alerts = (!strncasecmp(v, "on", 2) || *v == '1');
     } else if (keyIs(p, "hmodel", &v)) {
-        s.hondaModel = (!strncasecmp(v, "gior", 4) || !strncasecmp(v, "lead", 4)) ? HM_GIORNO : HM_WAVE110;
-        s.shiftRpm = (s.hondaModel == HM_GIORNO) ? 9000 : 8500;
+        s.hondaAuto = !strncasecmp(v, "auto", 4);
+        if (!s.hondaAuto)
+            s.setHondaModel((!strncasecmp(v, "gior", 4) || !strncasecmp(v, "lead", 4)) ? HM_GIORNO
+                            : !strncasecmp(v, "pcx", 3)                                ? HM_PCX
+                                                                                       : HM_WAVE110);
     } else if (keyIs(p, "skin", &v)) {
         s.skin = (!strncasecmp(v, "data", 4) || !strncasecmp(v, "wave", 4)) ? SKIN_DATA_WAVE
                : (!strncasecmp(v, "race", 4))                                ? SKIN_RACE_CODE
@@ -315,6 +323,12 @@ static void handleLine(char *line) {
         HondaKSource::setInvert(!strncasecmp(v, "on", 2) || *v == '1');
         Serial.printf("[gauge] K-line polarity %s (saved; applies on the next connect)\n",
                       HondaKSource::invert() ? "INVERTED (opto interface)" : "normal");
+        return;
+    } else if (!strncasecmp(p, "dtc", 3)) {              // dtc = read, dtc=clear = clear + read again
+        LinkStatus link;
+        const bool live = activeSrc == SRC_HONDA && sources[SRC_HONDA]->linkStatus(link) && link.state == LS_LIVE;
+        if (live) HondaKSource::requestDtc(keyIs(p, "dtc", &v) && !strncasecmp(v, "clear", 5));
+        else Serial.println("[gauge] fault codes need mode=honda and a connected ECU (ignition on)");
         return;
     } else if (!strncasecmp(p, "kdump", 5)) {
         HondaKSource::dumpOn = !HondaKSource::dumpOn;
@@ -473,7 +487,7 @@ static void updateOutputs(const GaugeView *v) {
 }
 
 // ---- screens ------------------------------------------------------------------------------------
-enum Screen { SCR_GAUGE, SCR_SETTINGS, SCR_TIMER, SCR_LOG, SCR_LINK, SCR_BTSCAN };
+enum Screen { SCR_GAUGE, SCR_SETTINGS, SCR_TIMER, SCR_LOG, SCR_LINK, SCR_BTSCAN, SCR_DTC };
 static Screen screen = SCR_GAUGE;
 
 // ---- drag timer ---------------------------------------------------------------------------------
@@ -610,6 +624,14 @@ static void openBtScan() {
     ObdSource::requestScan();                      // the data task scans; the modal shows the list
 }
 
+static bool dtcScanOnLink = false;                 // FAULT CODES page: read once the ECU answers
+static void openDtc() {
+    screen = SCR_DTC;
+    SimSource::touchThrottle = 0;
+    dtcScanOnLink = true;
+    dtc_ui::open();                                // drawn by loop()
+}
+
 static void openLink() {
     screen = SCR_LINK;
     SimSource::touchThrottle = 0;
@@ -652,6 +674,7 @@ static void repaintScreen() {                      // after something drew over 
         case SCR_LOG:      timer_ui::drawLog(runLog); break;
         case SCR_LINK:     link_ui::invalidate(); break;
         case SCR_BTSCAN:   scan_ui::invalidate(); break;
+        case SCR_DTC:      dtc_ui::invalidate(); break;
         default:           skinSetTheme(settings.theme); break;
     }
 }
@@ -720,6 +743,7 @@ static void handleTouch() {
                 case settings_ui::ACT_RESET_PEAK: click(1800, 40); model.resetPeaks(); break;
                 case settings_ui::ACT_CLOSE:      click(); closeSettings(); break;
                 case settings_ui::ACT_TIMER:      click(); openTimer(); break;
+                case settings_ui::ACT_CODES:      click(); openDtc(); break;
                 default: break;
             }
         }
@@ -755,6 +779,21 @@ static void handleTouch() {
             switch (link_ui::tap(sx, sy)) {
                 case link_ui::ACT_BACK: click(); closeSettings(); break;
                 case link_ui::ACT_SCAN: click(); openBtScan(); break;
+                case link_ui::ACT_CODES: click(); openDtc(); break;
+                default: break;
+            }
+        }
+        return;
+    }
+
+    if (screen == SCR_DTC) {
+        if (!pressed && down) {
+            down = false;
+            switch (dtc_ui::tap(sx, sy)) {
+                case dtc_ui::ACT_BACK:   click(); closeSettings(); break;
+                case dtc_ui::ACT_SCAN:   click(); HondaKSource::requestDtc(false); break;
+                case dtc_ui::ACT_CLEAR:  click(900, 120); HondaKSource::requestDtc(true); break;
+                case dtc_ui::ACT_REDRAW: click(); break;
                 default: break;
             }
         }
@@ -972,6 +1011,14 @@ void loop() {
     int src = activeSrc;
     if (src != shownSrc) { model.reset(now); shownSrc = src; }
 
+    if (src == SRC_HONDA) {                          // HONDA MODEL on AUTO: follow the ECU ID
+        Settings s = settings;
+        if (s.followHondaEcu(HondaKSource::detectedModel())) {
+            Serial.printf("[gauge] HONDA model AUTO -> %s, shift %u\n", hondaModelName(s.hondaModel), s.shiftRpm);
+            applySettings(s, screen == SCR_SETTINGS);
+        }
+    }
+
     GaugeSnapshot snap;
     bus::snapshot(snap);
     now = millis();          // read AFTER the snapshot: no stamp in it can be newer than `now`
@@ -984,7 +1031,16 @@ void loop() {
 
     if (screen == SCR_BTSCAN && !hasLink) closeSettings();   // source changed away from OBD
 
-    if (screen == SCR_LINK) {
+    if (screen == SCR_DTC && src != SRC_HONDA) closeSettings();   // source changed away from HONDA K
+
+    if (screen == SCR_DTC) {
+        const bool live = link.state == LS_LIVE;
+        if (live && dtcScanOnLink) { dtcScanOnLink = false; HondaKSource::requestDtc(false); }
+        static HondaDtcList codes;
+        HondaKSource::dtcList(codes);
+        dtc_ui::render(codes, live, settings);
+        updateOutputs(nullptr);
+    } else if (screen == SCR_LINK) {
         link_ui::render(link, now, settings);
         updateOutputs(nullptr);
     } else if (screen == SCR_BTSCAN) {

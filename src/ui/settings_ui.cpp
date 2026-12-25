@@ -52,9 +52,10 @@ static Rect alVal(int row) { return { 180, 72 + row * 42, 80, 24 }; }
 static Rect alUp(int row)  { return { 264, 72 + row * 42, 26, 24 }; }
 static const Rect RA_DEFAULT = {  12, 206, 150, 24 };
 // HONDA model: a visible chip on the source row (only when HONDA is the source) that opens
-// the model page, which holds two selectable model cards.
+// the model page: an AUTO card (model from the ECU ID), then one card per model.
 static const Rect R_HMODEL = { 186, 96, 54, 20 };
-static Rect hmCard(int i) { return { 12, 58 + i * 64, 296, 52 }; }
+static const Rect R_CODES  = { 248, 96, 64, 20 };     // HONDA K: fault codes
+static Rect hmCard(int i) { return { 12, 38 + i * 50, 296, 44 }; }
 // Sources shown in the picker (TOUCH and CUSTOM are hidden; still reachable over serial).
 static const uint8_t kShownSrc[] = { SRC_SIM_AUTO, SRC_SERIAL, SRC_OBD, SRC_HONDA };
 static const int kShownSrcN = (int)(sizeof kShownSrc / sizeof kShownSrc[0]);
@@ -162,7 +163,9 @@ static void compose(Canvas &cv, const Settings &s) {
         button(cv, t, sourceBtn(j), kSourceLabels[kShownSrc[j]], kShownSrc[j] == s.source, font_small);
     if (s.source == SRC_HONDA) {           // bike model chip: tap to open the Wave / Giorno page
         cv.text(font_small, 184, 90, "MODEL", C(C_MUTED), ALIGN_LEFT, 1);
-        button(cv, t, R_HMODEL, s.hondaModel == HM_GIORNO ? "GIORNO" : "WAVE", true, font_small);
+        button(cv, t, R_HMODEL, s.hondaAuto ? "AUTO" : hondaModelName(s.hondaModel), true, font_small);
+        cv.text(font_small, 246, 90, "ENGINE", C(C_MUTED), ALIGN_LEFT, 1);
+        button(cv, t, R_CODES, "CODES", false, font_small);
     }
 
     char buf[16];
@@ -228,14 +231,17 @@ static void composeHonda(Canvas &cv, const Settings &s) {
     for (int x = 8; x < 312; x++)
         cv.blendPixel(x, 30, C(t.accent), (uint8_t)(255 - (x - 8) * 200 / 304));
 
-    static const char *name[2] = { "WAVE 110", "GIORNO / LEAD 125" };
-    static const char *en[2] = { "air-cooled   OIL TEMP   shift 8500",
-                                 "liquid-cooled   COOLANT   shift 9000" };
-    static const char *th[2] = { "ระบายอากาศ   อุณหภูมิน้ำมัน   shift 8500",
-                                 "ระบายน้ำ   หล่อเย็น   shift 9000" };
-    for (int i = 0; i < 2; i++) {
+    static const char *const name[] = { "AUTO", "WAVE 110 / 125", "GIORNO / LEAD 125", "PCX 150 / 160" };
+    char enAuto[48], thAuto[96];
+    snprintf(enAuto, sizeof enAuto, "model from the ECU ID   now %s", hondaModelName(s.hondaModel));
+    snprintf(thAuto, sizeof thAuto, "ดูรุ่นจาก ECU เอง   ตอนนี้ %s", hondaModelName(s.hondaModel));
+    const char *const en[] = { enAuto, "air-cooled   OIL TEMP   shift 8500",
+                               "liquid-cooled   COOLANT   shift 9000", "liquid-cooled   COOLANT   shift 9000" };
+    const char *const th[] = { thAuto, "ระบายอากาศ   อุณหภูมิน้ำมัน   shift 8500",
+                               "ระบายน้ำ   หล่อเย็น   shift 9000", "ระบายน้ำ   หล่อเย็น   shift 9000" };
+    for (int i = 0; i <= HM_COUNT; i++) {
         Rect r = hmCard(i);
-        bool sel = s.hondaModel == i;
+        bool sel = i == 0 ? s.hondaAuto : !s.hondaAuto && s.hondaModel == i - 1;
         cv.fillRect(r.x, r.y, r.w, r.h, sel ? blend565(70, C(t.accent), C(C_BTN)) : C(C_BTN));
         uint16_t edge = sel ? C(t.accent) : C(C_EDGE);
         cv.fillRect(r.x, r.y, r.w, 1, edge);
@@ -243,8 +249,8 @@ static void composeHonda(Canvas &cv, const Settings &s) {
         cv.fillRect(r.x, r.y, 1, r.h, edge);
         cv.fillRect(r.x + r.w - 1, r.y, 1, r.h, edge);
         if (sel) cv.fillRect(r.x + 1, r.y + r.h - 3, r.w - 2, 2, C(t.accent));
-        cv.text(font_ui, r.x + 14, r.y + 23, name[i], C(sel ? t.accentBright : C_TEXT), ALIGN_LEFT, 1);
-        cv.text(i18n::font(font_small), r.x + 14, r.y + 42, i18n::T(en[i], th[i]), C(C_MUTED), ALIGN_LEFT, 1);
+        cv.text(font_ui, r.x + 14, r.y + 19, name[i], C(sel ? t.accentBright : C_TEXT), ALIGN_LEFT, 1);
+        cv.text(i18n::font(font_small), r.x + 14, r.y + 36, i18n::T(en[i], th[i]), C(C_MUTED), ALIGN_LEFT, 1);
     }
 }
 
@@ -344,10 +350,11 @@ static Action tapAlerts(int x, int y, Settings &s) {
 static Action tapHonda(int x, int y, Settings &s) {
     if (inside(R_DONE, x, y)) { s_page = 0; draw(s); return ACT_NONE; }
     Action a = ACT_NONE;
-    for (int i = 0; i < HM_COUNT; i++)
-        if (inside(hmCard(i), x, y) && s.hondaModel != i) {
-            s.hondaModel = i;
-            s.shiftRpm = (i == HM_GIORNO) ? 9000 : 8500;
+    if (inside(hmCard(0), x, y) && !s.hondaAuto) { s.hondaAuto = true; a = ACT_CHANGED; }
+    for (int m = 0; m < HM_COUNT; m++)
+        if (inside(hmCard(m + 1), x, y) && (s.hondaAuto || s.hondaModel != m)) {
+            s.hondaAuto = false;
+            if (s.hondaModel != m) s.setHondaModel(m);
             a = ACT_CHANGED;
         }
     if (a == ACT_CHANGED) draw(s);
@@ -390,6 +397,7 @@ Action tap(int x, int y, Settings &s) {
         return ACT_RESET_PEAK;
     }
     if (inside(R_TIMER, x, y)) return ACT_TIMER;
+    if (s.source == SRC_HONDA && inside(R_CODES, x, y)) return ACT_CODES;
     if (inside(R_COLORS, x, y)) { s.invert = !s.invert; return ACT_CHANGED; }   // main applies it
     if (inside(R_THEME, x, y)) {                                                 // open the theme page
         if (s.skin == SKIN_DEFAULT) { s_page = 3; draw(s); }                       // (DEFAULT skin only)

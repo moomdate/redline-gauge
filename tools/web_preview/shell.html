@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>REDLINE ลองกดหน้าจอ</title>
+<style>
+:root{color-scheme:dark;--bg:#14181b;--panel:#1d2327;--line:#39434a;--ink:#e4eaed;--dim:#9aa7af;--hot:#e23b35}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:16px/1.55 "Sukhumvit Set","Noto Sans Thai",system-ui,sans-serif;
+ display:grid;place-items:center;padding:24px 16px}
+main{display:grid;grid-template-columns:minmax(0,720px) 300px;gap:32px;align-items:start;max-width:1060px;width:100%}
+.board{background:#caa43a;border-radius:10px;padding:18px 22px;position:relative}
+.glass{background:#050607;border-radius:3px;padding:10px}
+canvas{display:block;width:100%;aspect-ratio:4/3;image-rendering:pixelated;touch-action:none;cursor:pointer}
+h1{font-size:20px;margin:0 0 4px}
+p{margin:0;color:var(--dim);font-size:14px}
+.side{display:grid;gap:20px}
+fieldset{border:0;border-top:1px solid var(--line);margin:0;padding:12px 0 0;display:grid;gap:10px}
+fieldset:disabled{opacity:.4}
+legend{padding:0 8px 0 0;font-weight:600}
+label{display:flex;align-items:center;justify-content:space-between;gap:12px}
+select,button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 12px;min-height:40px}
+button{cursor:pointer}button:hover{border-color:var(--dim)}
+:focus-visible{outline:2px solid #58b8ff;outline-offset:2px}
+input[type=checkbox]{width:22px;height:22px;accent-color:var(--hot)}
+input[type=range]{width:100%;accent-color:var(--hot);height:28px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+@media(max-width:820px){main{grid-template-columns:1fr;gap:20px;max-width:560px}.board{padding:10px}}
+</style></head><body>
+<main>
+ <div class="board"><div class="glass"><canvas id="lcd" width="320" height="240" aria-label="หน้าจอ REDLINE กดได้"></canvas></div></div>
+ <div class="side">
+  <div><h1>กดบนจอได้เลย</h1><p>หน้าจอมาจากโค้ด firmware จริง ส่วนรถและ ECU เป็นตัวจำลอง ปรับได้ด้านล่าง</p></div>
+  <fieldset id="bike"><legend>รถจำลอง</legend>
+   <label>รุ่น <select id="model"><option value="0">Wave 110i</option><option value="1">Giorno+</option><option value="2">Lead 125</option><option value="3">PCX</option><option value="4">รุ่นที่ไม่รู้จัก</option></select></label>
+   <label>กุญแจ ON <input type="checkbox" id="key" checked></label>
+   <label>ติดเครื่อง <input type="checkbox" id="engine" checked></label>
+   <label style="display:block">คันเร่ง <input type="range" id="thr" min="0" max="100" value="0"></label>
+  </fieldset>
+  <fieldset id="faults"><legend>โค้ดปัญหา</legend>
+   <div class="row"><button id="add">เพิ่มโค้ด</button><button id="codes">เพิ่มโค้ดแปลก</button></div>
+   <label>อาการยังไม่หายหลังลบ <input type="checkbox" id="stuck"></label>
+   <p>เพิ่มแล้วกด “สแกน” บนจอ จะลบโค้ดต้องดับเครื่องก่อน</p>
+  </fieldset>
+  <p id="note" hidden>ตัวปรับรถจำลองใช้ได้เมื่อ DATA SOURCE เป็น HONDA</p>
+ </div>
+</main>
+<script>
+var Module={onRuntimeInitialized(){
+ const $=id=>document.getElementById(id),lcd=$('lcd'),ctx=lcd.getContext('2d'),img=ctx.createImageData(320,240),out=new Uint32Array(img.data.buffer);
+ const lut=new Uint32Array(65536);
+ for(let c=0;c<65536;c++){const r=c>>11,g=c>>5&63,b=c&31;lut[c]=(255<<24|(b<<3|b>>2)<<16|(g<<2|g>>4)<<8|(r<<3|r>>2))>>>0}
+ let x=0,y=0,down=0,tapped=0;
+ const at=e=>{const r=lcd.getBoundingClientRect();x=Math.max(0,Math.min(319,(e.clientX-r.left)*320/r.width|0));y=Math.max(0,Math.min(239,(e.clientY-r.top)*240/r.height|0))};
+ lcd.onpointerdown=e=>{lcd.setPointerCapture(e.pointerId);at(e);down=1;tapped=1};
+ lcd.onpointermove=e=>{if(down)at(e)};
+ lcd.onpointerup=lcd.onpointercancel=()=>{down=0};
+ $('model').onchange=e=>Module._ecu_bike(+e.target.value);
+ $('key').onchange=e=>Module._ecu_key(e.target.checked);
+ $('engine').onchange=e=>Module._ecu_engine(e.target.checked);
+ $('thr').oninput=e=>Module._ecu_throttle(e.target.value/100);
+ $('stuck').onchange=e=>Module._ecu_stuck(e.target.checked);
+ const more=[[12,1,1],[8,1,1],[9,2,0],[29,1,0],[11,1,1],[19,1,0],[91,1,1]];let n=0;
+ $('add').onclick=()=>Module._ecu_fault(...more[n++%more.length]);
+ $('codes').onclick=()=>Module._ecu_fault(99,3,1);
+ const ms=()=>performance.now()+1000|0;
+ Module._app_boot(ms());
+ const fb=Module._app_fb()>>1;let last=0;
+ (function loop(t){
+  requestAnimationFrame(loop);
+  if(t-last<30)return;last=t;
+  Module._app_tick(ms(),x,y,down||tapped);tapped=0;
+  const src=Module.HEAPU16;for(let i=0;i<76800;i++)out[i]=lut[src[fb+i]];
+  ctx.putImageData(img,0,0);
+  const honda=Module._app_source()===5;$('bike').disabled=$('faults').disabled=!honda;$('note').hidden=honda;
+ })(0);
+}};
+</script>
+{{{ SCRIPT }}}
+</body></html>

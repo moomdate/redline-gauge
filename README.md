@@ -266,6 +266,14 @@ through its red 4-pin diagnostic connector. Other models may lay out the data di
     `2` = UART2 (GPIO22/27, CN1, default). `0` = UART0 (GPIO3/1, the USB header) — handy when the
     transceiver sits near the USB/VIN header. While HONDA K runs on UART0 the **USB log/commands are
     off** (that keeps log bytes off the K wire); they come back when you leave HONDA K. Saved in NVS.
+- **Bike model** (SETUP → MODEL, or `hmodel=auto|wave|giorno|pcx`): **AUTO** (default) reads the ECU ID and
+  recognises Wave 110i / 125i, Giorno+, Lead 125 and PCX 150 / 160. It sets the temperature label, the default
+  shift point and which main table to ask first (0x17 Wave, 0x11 the others). An ECU it doesn't know keeps the
+  model set before: pick the bike by hand, and please report the ECU ID shown on the K-LINE page.
+- **Fault codes** (SETUP → CODES, the CODES button on the K-LINE page, or `dtc` / `dtc=clear`): lists the present
+  and past codes in the ECU, 46 of them with a name in English or Thai. A code without a name still shows its
+  number. CLEAR asks first and only works with the ignition on and the engine stopped. It may also reset values
+  the ECU has learned. A code that comes straight back means the fault is still there.
 - **What it does**: wakes the ECU (K low 70 ms, high 130 ms), sends `FE 04 72 8C` and `72 05 00 F0 99`,
   then polls table 0x17 (`72 05 71 17 01`) and the O2 sensor in table 0x20 four times a second.
 - **Values**: RPM, throttle %, engine temp, battery, intake air (Wave 110i / 125i; not on a Wave 100i) and

@@ -1,5 +1,6 @@
 #include "data/honda_source.h"
 #include "data/honda_kline.h"
+#include "data/honda_models.h"
 #include "data/gauge_bus.h"
 #include "data/link_tracker.h"
 #include "config.h"
@@ -17,6 +18,34 @@ static LinkTracker s_link("K-LINE", "HONDA ECU LINK");
 static volatile bool  s_echo = false, s_hasO2 = false;
 static volatile uint8_t s_idle = 0;              // HondaKSource::Idle
 static volatile float s_o2Volts = 0, s_afr = 0;
+static volatile uint8_t s_model = HM_COUNT;      // from the ECU ID; HM_COUNT = unknown
+static uint8_t s_ecuId[5];
+static volatile bool s_hasId = false;
+
+// ---- fault codes: requested by the UI task, read by the data task ----
+enum DtcReq : uint8_t { DTC_REQ_NONE, DTC_REQ_READ, DTC_REQ_CLEAR };
+static volatile uint8_t s_dtcReq = DTC_REQ_NONE;     // stays set until the result is in s_dtc
+static HondaDtcList s_dtc;                           // single writer: the data task
+static portMUX_TYPE s_dtcLock = portMUX_INITIALIZER_UNLOCKED;
+
+void HondaKSource::requestDtc(bool clear) {
+    if (s_dtcReq == DTC_REQ_NONE) s_dtcReq = clear ? DTC_REQ_CLEAR : DTC_REQ_READ;
+}
+void HondaKSource::dtcList(HondaDtcList &out) {
+    const bool busy = s_dtcReq != DTC_REQ_NONE;      // read first: a result that lands now shows next time
+    portENTER_CRITICAL(&s_dtcLock);
+    out = s_dtc;
+    portEXIT_CRITICAL(&s_dtcLock);
+    if (busy) out.state = HDTC_BUSY;
+}
+static void finishDtc(const HondaDtcList &list) {
+    portENTER_CRITICAL(&s_dtcLock);
+    s_dtc = list;
+    portEXIT_CRITICAL(&s_dtcLock);
+    s_dtcReq = DTC_REQ_NONE;
+}
+
+uint8_t HondaKSource::detectedModel() { return s_model; }
 
 bool HondaKSource::invert() { return s_invert; }
 
@@ -50,6 +79,11 @@ void HondaKSource::retryIn(uint32_t ms, State then, const char *msg) {
     waitUntil_ = millis() + ms;
     after_ = then;
     state_ = S_WAIT;
+    if (s_dtcReq != DTC_REQ_NONE) {                  // never run a clear on a later connection
+        HondaDtcList list = s_dtc;
+        list.state = HDTC_NO_REPLY;
+        finishDtc(list);
+    }
 }
 
 void HondaKSource::begin() {
@@ -64,6 +98,9 @@ void HondaKSource::begin() {
     bus::setLink(Link::Connecting, "K-LINE INIT");
     s_link.start();
     s_hasO2 = false;
+    s_hasId = false;
+    s_model = HM_COUNT;
+    finishDtc(HondaDtcList());
 }
 
 void HondaKSource::end() {
@@ -169,13 +206,36 @@ bool HondaKSource::transact(const uint8_t *req, uint8_t n, uint32_t timeoutMs) {
 static volatile bool s_preferWave = true;
 void HondaKSource::setPreferWave(bool wave) { s_preferWave = wave; }
 
+// Some ECUs may not answer table 0x00: the model chosen in SETUP then stays in charge.
+void HondaKSource::readEcuId() {
+    uint8_t req[5], id[5];
+    hkTableRequest(HK_TABLE_ID, req);
+    for (int i = 0; i < 2; i++) {
+        delay(20);                                     // gap between messages
+        if (!transact(req, 5) || !hkDecodeEcuId(resp_, respLen_, id)) continue;
+        s_hasId = false;                               // the UI task reads s_ecuId only while this is set
+        memcpy(s_ecuId, id, sizeof id);
+        s_model = hondaModelForId(id);
+        s_hasId = true;
+        Serial.printf("[honda] ECU ID %02X%02X%02X%02X%02X: %s\n", id[0], id[1], id[2], id[3], id[4],
+                      s_model < HM_COUNT ? hondaModelName(s_model) : "not in the model list, using the SETUP model");
+        return;
+    }
+    Serial.println("[honda] no ECU ID (table 0x00): using the SETUP model");
+}
+
 bool HondaKSource::findTable() {
-    const uint8_t *order = s_preferWave ? HK_MAIN_ORDER_WAVE : HK_MAIN_ORDER_OTHER;
+    const bool wave = s_model < HM_COUNT ? s_model == HM_WAVE110 : s_preferWave;
+    const uint8_t *order = wave ? HK_MAIN_ORDER_WAVE : HK_MAIN_ORDER_OTHER;
     for (int i = 0; i < 4; i++) {
         uint8_t req[5];
         hkTableRequest(order[i], req);
         HondaData d;
         if (transact(req, 5, 300) && hkDecodeMain(resp_, respLen_, order[i], d)) {
+            if (hkTableBlank(resp_, respLen_)) {
+                Serial.printf("[honda] table 0x%02X answered but is empty, trying the next one\n", order[i]);
+                continue;
+            }
             table_ = order[i];
             o2Table_ = hkO2TableFor(table_, resp_, respLen_);
             Serial.printf("[honda] main table 0x%02X (%u bytes), O2 table 0x%02X\n", table_, respLen_, o2Table_);
@@ -198,6 +258,7 @@ void HondaKSource::poll() {
         s_link.connecting("WAKE-UP");
         sawEcho_ = false;
         const bool woke = wake();
+        if (woke) readEcuId();
         if (woke && findTable()) {
             errors_ = 0;
             o2On_ = true;
@@ -243,6 +304,7 @@ void HondaKSource::poll() {
             errors_ = 0;
             bus::setLink(Link::Live, "");
             s_link.reply();
+            if (s_dtcReq != DTC_REQ_NONE) runDtc();       // the link and lastRpm_ are fresh here
             pollO2();
         } else if (++errors_ >= 5) {
             Serial.printf("[honda] no table 0x%02X reply (%s), connecting again\n", table_,
@@ -310,6 +372,58 @@ void HondaKSource::pollO2() {
     }
 }
 
+// All pages of one list. A page without a reply is asked once more; two silent pages in a row
+// end the list. False = not even page 1 answered.
+bool HondaKSource::readDtcPages(uint8_t service, HondaDtcList &list) {
+    uint8_t answered = 0, silent = 0;
+    bool first = false;
+    for (uint8_t page = 1; page <= HK_DTC_PAGES && silent < 2; page++) {
+        uint8_t req[5];
+        hkRequest(service, page, req);
+        bool ok = false;
+        for (int i = 0; i < 2 && !ok; i++) {
+            delay(20);                                 // gap between messages
+            ok = transact(req, 5) && hkDecodeDtcPage(resp_, respLen_, service, page, list);
+        }
+        if (page == 1) first = ok;
+        if (ok) { answered++; silent = 0; s_link.reply(); } else silent++;
+    }
+    Serial.printf("[honda] fault codes 0x%02X: %u of %u pages answered\n", service, answered, HK_DTC_PAGES);
+    return first;
+}
+
+void HondaKSource::runDtc() {
+    HondaDtcList list;
+    if (s_dtcReq == DTC_REQ_CLEAR) {
+        bool ok = false;
+        const bool engineOn = lastRpm_ >= 100;
+        uint8_t req[5];
+        hkRequest(HK_DTC_CLEAR, HK_DTC_CLEAR_ARG, req);
+        for (int i = 0; i < 10 && !ok && !engineOn; i++) {
+            delay(100);
+            ok = transact(req, 5) && hkClearOk(resp_, respLen_);
+        }
+        Serial.printf("[honda] clear fault codes: %s\n", ok ? "OK" : engineOn ? "refused, the engine is running" : "the ECU didn't confirm");
+        if (!ok) {
+            list = s_dtc;                              // keep showing what was read before
+            list.state = engineOn ? HDTC_ENGINE_ON : HDTC_CLEAR_FAILED;
+            finishDtc(list);
+            return;
+        }
+        list.cleared = true;
+    }
+    const bool now = readDtcPages(HK_DTC_NOW, list), past = readDtcPages(HK_DTC_PAST, list);
+    list.state = now && past ? HDTC_OK : HDTC_NO_REPLY;    // half an answer is not "no codes"
+    for (uint8_t i = 0; i < list.count; i++) {
+        const HondaDtc &d = list.code[i];
+        const HondaDtcPart *p = hondaDtcPart(d.main);
+        Serial.printf("[honda]   %u-%u %s  %s %s\n", d.main, d.sub, d.now ? "now " : "past",
+                      p ? p->en : "(no name)", p ? hondaDtcFault(*p, d.sub, false) : "");
+    }
+    if (list.state == HDTC_OK && !list.count) Serial.println("[honda]   no fault codes");
+    finishDtc(list);
+}
+
 // Raw dump of every known table, bytes that changed since the last dump in [brackets].
 void HondaKSource::dump() {
     static const uint8_t tables[] = { 0x00, 0x10, 0x11, 0x13, 0x17, 0x20, 0x21, 0x60, 0x61,
@@ -342,9 +456,15 @@ bool HondaKSource::linkStatus(LinkStatus &out) {
         r.bad = bad;
     };
     bool tried = out.state != LS_CONNECTING || out.connects;
-    row("ECHO", !tried ? "--" : s_echo ? "YES" : "NO", tried && !s_echo);
     row("K-LINE IDLE", s_idle == IDLE_STUCK_LOW ? "STUCK LOW" : s_idle == IDLE_BUSY ? "BUSY" : "OK", s_idle == IDLE_STUCK_LOW);
     char v[14];
+    if (out.state == LS_LIVE && s_hasId) {         // connected: the echo is fine, show the bike instead
+        if (s_model < HM_COUNT) snprintf(v, sizeof v, "%s", hondaModelName(s_model));
+        else snprintf(v, sizeof v, "%02X%02X%02X%02X%02X", s_ecuId[0], s_ecuId[1], s_ecuId[2], s_ecuId[3], s_ecuId[4]);
+        row(s_model < HM_COUNT ? "MODEL" : "ECU ID", v, false);
+    } else {
+        row("ECHO", !tried ? "--" : s_echo ? "YES" : "NO", tried && !s_echo);
+    }
     if (s_hasO2) snprintf(v, sizeof v, "%.2f V", (float)s_o2Volts); else snprintf(v, sizeof v, "--");
     row("O2 SENSOR", v, false);
     if (s_hasO2) snprintf(v, sizeof v, "%.1f", (float)s_afr); else snprintf(v, sizeof v, "--");

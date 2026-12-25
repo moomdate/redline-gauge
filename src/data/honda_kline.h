@@ -45,6 +45,15 @@ inline bool hkIsTableReply(const uint8_t *f, size_t n, uint8_t table) {
     return hkFrameOk(f, n) && n >= 5 && f[0] == 0x02 && f[2] == 0x71 && f[3] == table;
 }
 
+// Table 0x00, the ECU's own ID: 02 <len> 71 00 <5 ID bytes> ... <cs>. All 00 / all FF = no ID.
+static const uint8_t HK_TABLE_ID = 0x00;
+inline bool hkDecodeEcuId(const uint8_t *f, size_t n, uint8_t id[5]) {
+    if (!hkIsTableReply(f, n, HK_TABLE_ID) || n < 4 + 5 + 1) return false;
+    uint8_t any = 0x00, all = 0xFF;
+    for (int i = 0; i < 5; i++) { id[i] = f[4 + i]; any |= id[i]; all &= id[i]; }
+    return any != 0x00 && all != 0xFF;
+}
+
 // Only what the gauge shows. hasX = false when the ECU sends FF ("no sensor") or the layout has no X.
 struct HondaData {
     float rpm, tps, temp, iat, batt, map, speed;
@@ -87,6 +96,13 @@ inline bool hkDecodeMain(const uint8_t *f, size_t n, uint8_t table, HondaData &d
     d.batt = (wide ? p[12] : p[10]) / 10.0f;
     d.hasSpeed = wide || (alt17 && len > 15);
     d.speed = wide ? p[13] : (alt17 && len > 15) ? p[15] : 0;
+    return true;
+}
+// An ECU may answer a main table it doesn't fill in: every data byte 00 or FF. A live table
+// always has battery volts in it, even with the engine off.
+inline bool hkTableBlank(const uint8_t *f, size_t n) {
+    for (size_t i = 4; i + 1 < n; i++)
+        if (f[i] != 0x00 && f[i] != 0xFF) return false;
     return true;
 }
 inline bool hkDecodeMain(const uint8_t *f, size_t n, HondaData &d) { return hkDecodeMain(f, n, HK_TABLE, d); }

@@ -12,7 +12,7 @@ namespace link_ui {
 
 struct Rect { int x, y, w, h; };
 static const Rect R_DONE = { 250, 4, 64, 22 };
-static const Rect R_SCAN = { 170, 4, 74, 22 };   // OBD BT only: open the pair modal
+static const Rect R_SCAN = { 170, 4, 74, 22 };   // OBD BT: open the pair modal; K-LINE: the fault codes
 static bool s_isObd = false;
 static const Rect R_CARD = { 8, 38, 304, 62 };
 
@@ -127,7 +127,7 @@ static void compose(Canvas &cv, const Page &p, const LinkStatus &k, const Theme 
     int tw = cv.text(font_ui, 12, 20, k.title, C(t.accentBright), ALIGN_LEFT, 2);
     cv.text(font_small, 12 + tw + 10, 19, k.subtitle, C(C_MUTED), ALIGN_LEFT, 1);
     button(cv, t, R_DONE, "DONE");
-    if (!strcmp(k.title, "OBD BT")) button(cv, t, R_SCAN, "BT SCAN");
+    button(cv, t, R_SCAN, s_isObd ? "BT SCAN" : "CODES");
     for (int x = 8; x < 312; x++) cv.blendPixel(x, 30, C(t.accent), (uint8_t)(255 - (x - 8) * 200 / 304));
 
     // status card: tinted panel with a coloured left rail
@@ -179,7 +179,7 @@ void render(const LinkStatus &st, uint32_t now, const Settings &s) {
 
 Action tap(int x, int y) {
     if (inside(R_DONE, x, y)) return ACT_BACK;
-    if (s_isObd && inside(R_SCAN, x, y)) return ACT_SCAN;
+    if (inside(R_SCAN, x, y)) return s_isObd ? ACT_SCAN : ACT_CODES;
     return ACT_NONE;
 }
 

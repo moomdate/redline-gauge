@@ -10,6 +10,10 @@
 #include "data/gauge_bus.h"
 #include "data/obd_parse.h"
 #include "data/honda_kline.h"
+#include "data/honda_models.h"
+#include "data/honda_dtc.h"
+#include "ui/dtc_ui.h"
+#include "ui/i18n.h"
 #include "ui/touch_cal_math.h"
 #include "data/serial_source.h"
 #include "data/sim_source.h"
@@ -827,6 +831,143 @@ static void test_honda_o2_afr() {
     TEST_ASSERT_FALSE(hkDecodeO2(ff, sizeof ff, raw));
 }
 
+static void test_honda_dtc() {
+    uint8_t req[5];
+    hkRequest(HK_DTC_NOW, 1, req);
+    const uint8_t want[5] = { 0x72, 0x05, 0x74, 0x01, 0x14 };
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want, req, 5);
+    hkRequest(HK_DTC_CLEAR, HK_DTC_CLEAR_ARG, req);
+    TEST_ASSERT_EQUAL_HEX8(0x26, req[4]);                         // 72 05 60 03 26
+
+    HondaDtcList l;
+    uint8_t f[12] = { 0x02, 12, 0x74, 0x01, 0x01, 7, 1, 0, 0, 99, 4, 0 };
+    f[11] = hkChecksum(f, 11);
+    TEST_ASSERT_TRUE(hkDecodeDtcPage(f, 12, HK_DTC_NOW, 1, l));
+    TEST_ASSERT_EQUAL_UINT8(2, l.count);                          // the empty slot is skipped
+    TEST_ASSERT_FALSE(hkDecodeDtcPage(f, 12, HK_DTC_NOW, 2, l));  // another page
+    TEST_ASSERT_FALSE(hkDecodeDtcPage(f, 12, HK_DTC_PAST, 1, l)); // another list
+    f[2] = HK_DTC_PAST; f[9] = 21; f[10] = 1;
+    f[11] = hkChecksum(f, 11);
+    TEST_ASSERT_TRUE(hkDecodeDtcPage(f, 12, HK_DTC_PAST, 1, l));
+    TEST_ASSERT_EQUAL_UINT8(3, l.count);                          // 7-1 is in both lists: once
+    TEST_ASSERT_EQUAL_UINT8(2, l.nowCount());
+    for (int i = 0; i < 200; i++) l.add(100 + i / 100, i, false);
+    TEST_ASSERT_EQUAL_UINT8(HondaDtcList::kMax, l.count);         // never past the end
+
+    uint8_t ok[6] = { 0x02, 6, 0x60, 0x00, 0x00, 0 };
+    ok[5] = hkChecksum(ok, 5);
+    TEST_ASSERT_TRUE(hkClearOk(ok, 6));
+    ok[3] = 1; ok[5] = hkChecksum(ok, 5);
+    TEST_ASSERT_FALSE(hkClearOk(ok, 6));
+
+    TEST_ASSERT_NULL(hondaDtcPart(99));
+    TEST_ASSERT_EQUAL_STRING("voltage low", hondaDtcFault(*hondaDtcPart(7), 1, false));
+    TEST_ASSERT_EQUAL_STRING("fault", hondaDtcFault(*hondaDtcPart(7), 9, false));   // unlisted sub
+}
+
+// Every name fits between the code and the NOW / PAST tag, and every Thai letter is in the font.
+static void test_honda_dtc_names_fit() {
+    gauge_ui::begin(push, kThemes[0]);
+    Canvas &cv = gauge_ui::canvas();
+    int listed = 0;
+    for (int lang = 0; lang < 2; lang++) {
+        i18n::set(lang);
+        const GaugeFont &font = i18n::font(font_small);
+        const int tag = cv.textWidth(font, i18n::T("PAST", "ตอนนี้"));
+        for (const HondaDtcPart &p : HONDA_DTC_PARTS)
+            for (int sub = 1; sub <= 3; sub++) {
+                if (p.sub[sub - 1] == HF_NONE) continue;
+                listed += lang;
+                char t[112];
+                snprintf(t, sizeof t, "%s %s", i18n::T(p.en, p.th), hondaDtcFault(p, sub, lang));
+                TEST_ASSERT_LESS_THAN_MESSAGE(306 - tag - 4 - 62, cv.textWidth(font, t), t);
+                for (const char *s = t; *s;) {
+                    uint16_t c = (uint8_t)*s++;
+                    if (c >= 0xE0) { c = (c & 15) << 12 | (s[0] & 63) << 6 | (s[1] & 63); s += 2; }
+                    bool found = false;
+                    for (int g = 0; g < font.count; g++) found |= font.glyphs[g].code == c;
+                    TEST_ASSERT_TRUE_MESSAGE(found, t);
+                }
+            }
+    }
+    i18n::set(0);
+    TEST_ASSERT_EQUAL(46, listed);                                // the number in the docs
+}
+
+static void test_dtc_page() {
+    gauge_ui::begin(push, kThemes[0]);
+    Settings s;
+    HondaDtcList l;
+    l.state = HDTC_OK;
+    for (int i = 0; i < 7; i++) l.add(12 + i, 1, i < 2);
+    dtc_ui::open();
+    dtc_ui::render(l, true, s);
+    pushes = 0;
+    dtc_ui::render(l, true, s);
+    TEST_ASSERT_EQUAL(0, pushes);                                                 // nothing changed
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_SCAN, dtc_ui::tap(212, 15));
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_REDRAW, dtc_ui::tap(298, 220));                 // next page
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_NONE, dtc_ui::tap(298, 220));                   // that was the last
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_REDRAW, dtc_ui::tap(50, 220));                  // CLEAR asks first
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_REDRAW, dtc_ui::tap(158, 220));                 // CANCEL
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_REDRAW, dtc_ui::tap(50, 220));
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_CLEAR, dtc_ui::tap(50, 220));                   // YES
+    dtc_ui::tap(50, 220);                                                         // asking again...
+    dtc_ui::render(l, false, s);                                                  // ...but the link drops
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_NONE, dtc_ui::tap(50, 220));
+    dtc_ui::render(l, true, s);
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_REDRAW, dtc_ui::tap(50, 220));                  // has to ask again
+    HondaDtcList none;
+    none.state = HDTC_OK;
+    dtc_ui::open();
+    dtc_ui::render(none, true, s);
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_NONE, dtc_ui::tap(50, 220));                    // nothing to clear
+    TEST_ASSERT_EQUAL(dtc_ui::ACT_BACK, dtc_ui::tap(282, 15));
+}
+
+static void test_honda_ecu_id() {
+    uint8_t req[5];
+    hkTableRequest(HK_TABLE_ID, req);
+    TEST_ASSERT_EQUAL_HEX8(0x18, req[4]);                         // 72 05 71 00 18
+    uint8_t f[10] = { 0x02, 0x0A, 0x71, 0x00, 0x01, 0x05, 0x2A, 0x0D, 0x01, 0 }, id[5];
+    f[9] = hkChecksum(f, 9);
+    TEST_ASSERT_TRUE(hkDecodeEcuId(f, 10, id));
+    TEST_ASSERT_EQUAL_UINT8(HM_GIORNO, hondaModelForId(id));
+    f[9]++;
+    TEST_ASSERT_FALSE(hkDecodeEcuId(f, 10, id));                  // bad checksum
+    uint8_t none[10] = { 0x02, 0x0A, 0x71, 0x00, 0, 0, 0, 0, 0, 0 };
+    none[9] = hkChecksum(none, 9);
+    TEST_ASSERT_FALSE(hkDecodeEcuId(none, 10, id));               // blank ID
+
+    const uint8_t wave[5] = { 0x01, 0x01, 0x88, 0x0D, 0x01 }, waveRev[5] = { 0x01, 0x03, 0x4C, 0x0D, 0x11 },
+                  lead[5] = { 0x01, 0x04, 0x78, 0x0D, 0x01 }, pcx[5] = { 0x01, 0x05, 0x04, 0x0D, 0x02 },
+                  scoopy[5] = { 0x01, 0x03, 0xF9, 0x0D, 0x01 }, shared[5] = { 0x01, 0x01, 0x87, 0x00, 0x00 };
+    TEST_ASSERT_EQUAL_UINT8(HM_WAVE110, hondaModelForId(wave));
+    TEST_ASSERT_EQUAL_UINT8(HM_WAVE110, hondaModelForId(waveRev));
+    TEST_ASSERT_EQUAL_UINT8(HM_GIORNO, hondaModelForId(lead));
+    TEST_ASSERT_EQUAL_UINT8(HM_PCX, hondaModelForId(pcx));
+    TEST_ASSERT_EQUAL_UINT8(HM_COUNT, hondaModelForId(scoopy));   // not listed
+    TEST_ASSERT_EQUAL_UINT8(HM_COUNT, hondaModelForId(shared));   // Scoopy-i and a Wave share this code
+
+    // a table the ECU answers without filling it in is skipped; engine off (rpm 0) is not blank
+    uint8_t t[19] = { 0x02, 19, 0x71, 0x11 };
+    t[9] = 0xFF;
+    TEST_ASSERT_TRUE(hkTableBlank(t, sizeof t));
+    t[16] = 124;                                                  // battery 12.4 V
+    TEST_ASSERT_FALSE(hkTableBlank(t, sizeof t));
+
+    Settings s;
+    s.shiftRpm = 7750;
+    TEST_ASSERT_FALSE(s.followHondaEcu(HM_WAVE110));              // same model: own shift point kept
+    TEST_ASSERT_FALSE(s.followHondaEcu(HM_COUNT));                // unknown ECU: nothing changes
+    TEST_ASSERT_EQUAL_UINT16(7750, s.shiftRpm);
+    TEST_ASSERT_TRUE(s.followHondaEcu(HM_PCX));
+    TEST_ASSERT_EQUAL_UINT8(HM_PCX, s.hondaModel);
+    TEST_ASSERT_EQUAL_UINT16(9000, s.shiftRpm);
+    s.hondaAuto = false;
+    TEST_ASSERT_FALSE(s.followHondaEcu(HM_WAVE110));              // picked by hand: the ECU ID is ignored
+}
+
 static void test_honda_o2_d0() {
     uint8_t req[5];
     hkTableRequest(HK_TABLE_O2_D0, req);
@@ -1412,12 +1553,20 @@ static void test_settings_taps() {
     settings_ui::openMain();
     TEST_ASSERT_EQUAL(settings_ui::ACT_NONE, settings_ui::tap(159, 106, s));     // HONDA again -> model page
     TEST_ASSERT_EQUAL_UINT8(HM_WAVE110, s.hondaModel);                           // default
-    settings_ui::tap(160, 148, s);                                              // pick GIORNO card
+    TEST_ASSERT_TRUE(s.hondaAuto);                                               // default: from the ECU ID
+    settings_ui::tap(160, 210, s);                                              // pick PCX card
+    TEST_ASSERT_FALSE(s.hondaAuto);
+    TEST_ASSERT_EQUAL_UINT8(HM_PCX, s.hondaModel);
+    TEST_ASSERT_EQUAL_UINT16(9000, s.shiftRpm);
+    settings_ui::tap(160, 160, s);                                              // pick GIORNO card
     TEST_ASSERT_EQUAL_UINT8(HM_GIORNO, s.hondaModel);
     TEST_ASSERT_EQUAL_UINT16(9000, s.shiftRpm);                                 // Giorno default shift
-    settings_ui::tap(160, 84, s);                                              // pick WAVE card
+    settings_ui::tap(160, 110, s);                                             // pick WAVE card
     TEST_ASSERT_EQUAL_UINT8(HM_WAVE110, s.hondaModel);
     TEST_ASSERT_EQUAL_UINT16(8500, s.shiftRpm);                                 // Wave default shift
+    TEST_ASSERT_EQUAL(settings_ui::ACT_CHANGED, settings_ui::tap(160, 60, s));   // AUTO card
+    TEST_ASSERT_TRUE(s.hondaAuto);
+    TEST_ASSERT_EQUAL_UINT8(HM_WAVE110, s.hondaModel);                           // kept until an ECU answers
     TEST_ASSERT_EQUAL(settings_ui::ACT_NONE, settings_ui::tap(282, 15, s));      // BACK
     settings_ui::openMain();
 }
@@ -1466,6 +1615,10 @@ int main(int, char **) {
     RUN_TEST(test_honda_kline_frames);
     RUN_TEST(test_honda_o2_afr);
     RUN_TEST(test_honda_o2_d0);
+    RUN_TEST(test_honda_ecu_id);
+    RUN_TEST(test_honda_dtc);
+    RUN_TEST(test_honda_dtc_names_fit);
+    RUN_TEST(test_dtc_page);
     RUN_TEST(test_afr_panel);
     RUN_TEST(test_obd_polls_only_shown_items);
     RUN_TEST(test_extra_panel_items_are_selectable);

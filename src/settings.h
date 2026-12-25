@@ -13,8 +13,10 @@ enum PanelSet : uint8_t { PANELS_AUTO, PANELS_STANDARD, PANELS_HYBRID, PANELS_CO
 // OFF = hidden, for hybrids / CVTs where a gear number means nothing.
 enum GearMode : uint8_t { GEARMODE_AUTO, GEARMODE_OFF, GEARMODE_COUNT };
 // Honda model profile (HONDA K source): sets the temperature label and default shift point.
-//   Wave 110i = air-cooled (OIL TEMP), shift 8500.  Giorno+/Lead = liquid-cooled (COOLANT), shift 9000.
-enum HondaModel : uint8_t { HM_WAVE110, HM_GIORNO, HM_COUNT };
+//   Wave 110i / 125i = air-cooled (OIL TEMP), shift 8500.  Giorno+ / Lead and PCX = liquid-cooled
+//   (COOLANT), shift 9000.  Saved in NVS: add new models before HM_COUNT.
+enum HondaModel : uint8_t { HM_WAVE110, HM_GIORNO, HM_PCX, HM_COUNT };
+inline const char *hondaModelName(uint8_t m) { return m == HM_WAVE110 ? "WAVE" : m == HM_PCX ? "PCX" : "GIORNO"; }
 // Display skin (whole gauge layout). DEFAULT = the original; DATA WAVE = scrolling-waveform panels;
 // RACE CODE = round rev dial with a lit arc.
 enum Skin : uint8_t { SKIN_DEFAULT, SKIN_DATA_WAVE, SKIN_RACE_CODE, SKIN_COUNT };
@@ -37,6 +39,7 @@ struct Settings {
     uint8_t  units      = 0;             // speed display: 0 = km/h, 1 = mph (data stays km/h)
     uint8_t  lang       = 0;             // UI language: 0 = EN, 1 = TH
     uint8_t  hondaModel = HM_WAVE110;    // HONDA K profile: temp label + default shift point
+    bool     hondaAuto  = true;          // follow the model read from the ECU ID (honda_models.h)
     uint8_t  skin       = SKIN_DEFAULT;  // display skin (gauge layout)
     bool     alerts     = true;          // critical warnings: on-screen banner + LED + beep
     uint8_t  alertCoolant = COOLANT_CRIT;  // °C, overheat alert point
@@ -49,6 +52,18 @@ struct Settings {
 #else
     bool     invert     = false;
 #endif
+
+    void setHondaModel(uint8_t m) {      // also sets that model's default shift point
+        hondaModel = m;
+        shiftRpm = m == HM_WAVE110 ? 8500 : 9000;
+    }
+    // AUTO: take the model the ECU ID named. The same model again changes nothing, so a shift
+    // point set by hand survives every reconnect. True = settings changed.
+    bool followHondaEcu(uint8_t detected) {
+        if (!hondaAuto || detected >= HM_COUNT || detected == hondaModel) return false;
+        setHondaModel(detected);
+        return true;
+    }
 
     static const uint16_t kShiftMin = 3000, kShiftMax = RPM_MAX, kShiftStep = 250;
     static const uint8_t  kBrightMin = 20, kBrightStep = 20;
