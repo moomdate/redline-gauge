@@ -4,6 +4,25 @@ Ready-to-flash images for every version are on the [Releases page](https://githu
 (one per panel type, see [how to flash](docs/release-flashing.md)). Versions follow [semver](https://semver.org):
 new features bump the middle number, fixes the last one.
 
+## [2.1.0] - 2026-12-25
+
+### Added
+- **HONDA K picks the bike model by itself.** At connect the gauge reads the ECU ID (table `0x00`) and, for a
+  **Wave 110i / 125i, Giorno+, Lead 125 or PCX 150 / 160** it knows, sets the temperature label (OIL TEMP /
+  COOLANT) and the default shift point, and asks that bike's main table first (`0x17` Wave, `0x11` the others).
+  SETUP -> MODEL has a new **AUTO** card (on by default, also after an update) and a **PCX** card; picking a bike
+  turns AUTO off. An ECU that isn't listed keeps the model set before. Serial: `hmodel=auto|wave|giorno|pcx`.
+  A shift point set by hand is kept while the bike stays the same model.
+- **HONDA K reads and clears the ECU's fault codes.** SETUP -> CODES, or the CODES button on the K-LINE page
+  (serial: `dtc`, `dtc=clear`). Lists every present and past code the ECU reports; 46 of them have a name in
+  English and Thai. CLEAR asks first, needs the engine stopped, and reads the codes again afterwards.
+- The K-LINE page shows the model while connected, or the raw ECU ID when it isn't in the list.
+
+### Fixed
+- HONDA K: a main table the ECU answers without any data in it is skipped instead of being used.
+
+The ECU IDs come from other gauges' firmware. Neither the IDs nor the fault codes are checked on a real bike yet.
+
 ## [2.0.3] - 2026-11-15
 
 ### Fixed
